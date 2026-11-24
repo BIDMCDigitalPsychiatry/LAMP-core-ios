@@ -47,6 +47,12 @@ class HomeViewController: UIViewController {
     private var isWebpageLoaded = false
     // Weak, so it clears itself once the alert closes (or if it never appeared)
     private weak var loginRetryAlert: UIAlertController?
+    // The dashboard keeps its own login: back after this long, check it's still logged in
+    private static let dashboardLoginCheckAfterAway: TimeInterval = 10 * 60
+    private var backgroundedAt: Date?
+    private var dashboardLoadedInBackground = false
+    // Only the most recently started dashboard load opens its page
+    private var dashboardLoadID = 0
     private lazy var lampAPI: NetworkingAPI = {
         return NetworkConfig.networkingAPI()
     }()
@@ -133,6 +139,8 @@ class HomeViewController: UIViewController {
         }
         NotificationCenter.default.addObserver(self, selector: #selector(appDidActive(_:)),
                                                name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(appDidEnterBackground(_:)),
+                                               name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(reachabilityChanged(note:)), name: NSNotification.Name(rawValue: "Reachability"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleSessionExpired(_:)),
                                                name: .lampSessionExpired, object: nil)
@@ -175,6 +183,7 @@ class HomeViewController: UIViewController {
     deinit {
         wkWebView.stopLoading()
         NotificationCenter.default.removeObserver(self, name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSNotification.Name(rawValue: "Reachability"), object: nil)
         
         wkWebView.configuration.userContentController.removeScriptMessageHandler(forName: ScriptMessageHandler.login.rawValue)
@@ -198,9 +207,18 @@ private extension HomeViewController {
         if isWebpageLoaded == false && !indicator.isAnimating {
             loadWebPage()
         } else {
+            let loadedInBackground = Endpoint.isBearerSession && dashboardLoadedInBackground
+            let awayLong = Endpoint.isBearerSession && wasAwayLong()
+            backgroundedAt = nil
             Task { @MainActor in
                 // The open dashboard is still logged in the old way: reload it
                 if await DashboardLogin.upgradeIfNeeded() {
+                    loadWebPage()
+                } else if loadedInBackground && !indicator.isAnimating {
+                    // Opened during a background launch, so the participant hasn't seen it yet
+                    loadWebPage()
+                } else if awayLong, !indicator.isAnimating, await dashboardLoginLapsed(), !indicator.isAnimating {
+                    // Back after a while and the dashboard's own login has lapsed: log it in again
                     loadWebPage()
                 }
             }
@@ -215,6 +233,31 @@ private extension HomeViewController {
         }
     }
     
+    @objc func appDidEnterBackground(_ notification: Notification) {
+        backgroundedAt = Date()
+    }
+
+    func wasAwayLong() -> Bool {
+        guard let backgroundedAt = backgroundedAt else { return false }
+        return Date().timeIntervalSince(backgroundedAt) > Self.dashboardLoginCheckAfterAway
+    }
+
+    /// Asks the server from inside the web view, so it checks the dashboard's own
+    /// login. True only for a definite 401: offline or other errors leave the page alone
+    @MainActor
+    func dashboardLoginLapsed() async -> Bool {
+        guard let url = URL(string: LampURL.baseURLString)?.appendingPathComponent("session-info") else {
+            return false
+        }
+        let script = "const response = await fetch(url, {credentials: 'include'}); return response.status"
+        return await withCheckedContinuation { continuation in
+            wkWebView.callAsyncJavaScript(script, arguments: ["url": url.absoluteString], in: nil, in: .page) { result in
+                let status = (try? result.get()) as? Int
+                continuation.resume(returning: status == 401)
+            }
+        }
+    }
+
     func loadWebView() {
         
         wkWebView = makeWebView()
@@ -295,15 +338,21 @@ private extension HomeViewController {
     /// The spinner runs during the fetch, so foreground and reachability reloads wait for it.
     @MainActor
     func loadDashboard(_ pageURL: URL) async {
+        dashboardLoadID += 1
+        let loadID = dashboardLoadID
         indicator.startAnimating()
         view.bringSubviewToFront(indicator)
-        guard let url = await DashboardLogin.url(for: pageURL) else {
+        let url = await DashboardLogin.url(for: pageURL)
+        // A newer load (such as a notification tap) started while this one fetched its login link
+        guard loadID == dashboardLoadID else { return }
+        guard let url = url else {
             indicator.stopAnimating()
             showLoginRetryAlert(for: pageURL)
             return
         }
         // A foreground or reachability reload got through while the alert was up
         loginRetryAlert?.dismiss(animated: true)
+        dashboardLoadedInBackground = UIApplication.shared.applicationState == .background
         wkWebView.load(URLRequest(url: url))
     }
 
