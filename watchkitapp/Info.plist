@@ -30,8 +30,6 @@
 	<false/>
 	<key>LAMP_API</key>
 	<string>$(LAMP_API)</string>
-	<key>NSAllowsArbitraryLoads</key>
-	<true/>
 	<key>NSHealthShareUsageDescription</key>
 	<string>Your Health data is required for clinical study.</string>
 	<key>NSHealthUpdateUsageDescription</key>
