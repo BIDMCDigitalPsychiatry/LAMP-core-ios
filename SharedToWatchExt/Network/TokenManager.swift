@@ -242,7 +242,7 @@ actor TokenManager {
         struct LoginResponse: Decodable { var mobileAuth: MobileTokens }
         let login = await Self.perform(request, session: session)
         guard login.status == 200, let loginData = login.data,
-              let tokens = try? JSONDecoder().decode(LoginResponse.self, from: loginData) else { return false }
+              let tokens = try? JSONDecoder().decode(LoginResponse.self, from: loginData).mobileAuth else { return false }
         // A logout or new login while the request was in flight: discard.
         guard refreshToken == nil, Endpoint.getBase64BasicAuth() == basic else { return false }
 
