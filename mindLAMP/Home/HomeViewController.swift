@@ -6,6 +6,7 @@
 //
 
 import UIKit
+import SwiftUI
 import WebKit
 import LAMP
 //import Combine
@@ -176,7 +177,7 @@ private extension HomeViewController {
         //wkWebView.scrollView.contentInsetAdjustmentBehavior = .never
         //wkWebView.addSubview(indicator)
         self.view.addSubview(indicator)
-//        
+//
 //        let button = UIButton()
 //        button.setTitle("Retry", for: .normal)
 //        button.frame = CGRect(x: 0, y: 0, width: 100, height: 20)
@@ -186,9 +187,12 @@ private extension HomeViewController {
 //            button.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor)])
 //        button.addTarget(self, action: #selector(retry), for: UIControl.Event.touchUpInside)
 //        button.layer.zPosition = 100
-//        
+//
         NSLayoutConstraint.activate([indicator.centerXAnchor.constraint(equalTo: view.centerXAnchor),
                                      indicator.centerYAnchor.constraint(equalTo: view.centerYAnchor)])
+        Task {
+            await VideoDiaryUploadCoordinator.shared.registerDelegate(self)
+        }
         //To show activity indicator when webview is Loading..
         loadingObservation = wkWebView.observe(\.isLoading, options: [.new, .old]) { [weak self] (_, change) in
             guard let strongSelf = self else { return }
@@ -224,9 +228,11 @@ private extension HomeViewController {
                 wkWebView.load(URLRequest(url: feedURL))
                 feedURLToLoad = nil
             } else {
+                print("jp self.lampDashboardURLwithToken = \(self.lampDashboardURLwithToken)")
                 wkWebView.load(URLRequest(url: self.lampDashboardURLwithToken))
             }
         } else {
+            print("jp = \(LampURL.dashboardDigital)")
             wkWebView.load(URLRequest(url: LampURL.dashboardDigital))
         }
     }
@@ -248,6 +254,7 @@ private extension HomeViewController {
         configuration.userContentController.add(LeakAvoider(delegate:self), name: ScriptMessageHandler.logout.rawValue)
         configuration.userContentController.add(LeakAvoider(delegate:self), name: ScriptMessageHandler.renewToken.rawValue)
         configuration.userContentController.add(LeakAvoider(delegate:self), name: ScriptMessageHandler.allowSpeech.rawValue)
+        configuration.userContentController.add(LeakAvoider(delegate:self), name: ScriptMessageHandler.beginVideoDiary.rawValue)
         configuration.userContentController.add(LeakAvoider(delegate:self), name: "loadchecker")
         let source = """
 function captureDivs() {
@@ -320,7 +327,9 @@ window.onload = captureDivs;
     }
     
     func performOnLogout() {
-        
+        Task {
+            await VideoDiaryUploadCoordinator.shared.cancelAllDueToLogout()
+        }
         LeakAvoider.cleanCache()
         //send lamp.analytics for logout
         guard let _ = Endpoint.getAuthHeader(), let participantId = User.shared.userId else {
@@ -508,12 +517,16 @@ extension HomeViewController: WKScriptMessageHandler {
             if divCount > 0 {
                 isWebpageLoaded = true
             }
+            
+            //Load Video Recorder from here
+            // start with VideoDiaryHelper
+            
         } else if message.name == ScriptMessageHandler.renewToken.rawValue {
             guard let dictBody = message.body as? [String: Any] else {
                 printError("Message body not in expected format.")
                 return
             }
-            print("dictBody renewToken  ctrlr= \(dictBody)\n")
+            print("dictBody = \(dictBody)\n")
             let bearerAccessToken = (dictBody[ScriptMessageKey.accessToken.rawValue] as? String)
             let bearerRefreshToken = (dictBody[ScriptMessageKey.refreshToken.rawValue] as? String)
             if let bearerAccessToken {
@@ -533,7 +546,133 @@ extension HomeViewController: WKScriptMessageHandler {
                 }
             }
 
+        } else if message.name == ScriptMessageHandler.beginVideoDiary.rawValue {
+            Task { @MainActor in
+                guard let dictBody = message.body as? [String: Any] else {
+                    printError("Message body not in expected format.- \(message.body)")
+                    return
+                }
+                print("dictBody = \(dictBody)\n")
+
+                guard let apiBase = URL(string: LampURL.videoUploadServiceBaseURLString) else {
+                    printError("Invalid API base URL for video diary upload.")
+                    return
+                }
+                let authHeader = LampURL.videoUploadServiceAuthorizationHeader
+                guard let recordingConfig = VideoDiary.RecordingConfiguration(messageBody: dictBody),
+                      let uploadConfig = VideoMultipartUploadService.uploadConfiguration(
+                          fromMessageBody: dictBody,
+                          apiBaseURL: apiBase,
+                          authorizationHeaderValue: authHeader
+                      ) else {
+                    printError("Invalid video diary payload: need activityId, participantId, and settings.")
+                    return
+                }
+
+                let activityTitle = VideoDiaryMessageParsing.string(from: dictBody["activityName"])
+                printDebug("[VideoDiaryUpload] beginVideoDiary: presenting recorder activityId=\(uploadConfig.activityId) participantId=\(uploadConfig.participantId)")
+                let helper = VideoDiaryHelper(configuration: recordingConfig)
+                let hostingController = VideoDiaryRecordingHostingController(
+                    rootView: VideoDiaryRecordingView(
+                        videoHelper: helper,
+                        activityTitle: activityTitle,
+                        onSubmitRecording: { [weak self, recordingConfig, apiBase, uploadConfig] fileURL in
+                            guard let self else { return }
+                            printDebug("[VideoDiaryUpload] recording submitted path=\(fileURL.lastPathComponent)")
+                            self.dismiss(animated: true) {
+                                Task {
+                                    do {
+                                        try await VideoDiaryUploadCoordinator.shared.enqueue(
+                                            sourceVideoFileURL: fileURL,
+                                            recordingConfiguration: recordingConfig,
+                                            apiBaseURL: apiBase,
+                                            participantId: uploadConfig.participantId,
+                                            activityId: uploadConfig.activityId,
+                                            policy: .default
+                                        )
+                                    } catch {
+                                        printError("Video diary enqueue failed: \(error.localizedDescription)")
+                                    }
+                                }
+                            }
+                        },
+                        onDismiss: { [weak self] in
+                            self?.dismiss(animated: true)
+                        }
+                    )
+                )
+                hostingController.modalPresentationStyle = .fullScreen
+                self.present(hostingController, animated: true)
+            }
         }
     }
 }
 
+extension HomeViewController: VideoDiaryUploadCoordinatorDelegate {
+    func videoDiaryUploadDidInitiate(jobId: UUID, videoKey: String, metadata: VideoUploadInitiatedMetadata) {
+        notifyWebOnVideoSubmit(videoKey: videoKey, metadata: metadata)
+    }
+
+    func videoDiaryUploadDidFinish(jobId: UUID, result: Swift.Result<Void, Error>) {
+        switch result {
+        case .success:
+            printDebug("[VideoDiaryUpload] background upload finished: success")
+        case .failure(let error):
+            printDebug("[VideoDiaryUpload] background upload finished: failure \(error.localizedDescription)")
+        }
+    }
+}
+
+/// Full-screen video diary can rotate into landscape alongside the rest of the app (capture orientation is updated to match).
+final class VideoDiaryRecordingHostingController: UIHostingController<VideoDiaryRecordingView> {
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        [.portrait, .landscapeLeft, .landscapeRight]
+    }
+
+    override var shouldAutorotate: Bool {
+        true
+    }
+}
+
+private extension HomeViewController {
+    /// Calls a dashboard JS hook when multipart initiate returns the server-side video key.
+    func notifyWebOnVideoSubmit(videoKey: String, metadata: VideoUploadInitiatedMetadata) {
+        let now = Date().timeInMilliSeconds
+        let durationText = String(format: "%.2f", metadata.durationSeconds)
+        let resolutionText = "\(min(metadata.width, metadata.height))"
+        let payload: [String: Any] = [
+            "participantId": metadata.participantId,
+            "activityId": metadata.activityId,
+            "static_data": [
+                "videoKey": videoKey,
+                "metadata": [
+                    "duration": durationText,
+                    "resolution": resolutionText,
+                    "fileSize": "\(metadata.fileSizeBytes)",
+                    "timestamp": "\(now)",
+                    "mimeType": metadata.mimeType
+                ],
+            ],
+            "timestamp": now,
+            "done": true
+        ]
+
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let jsonText = String(data: data, encoding: .utf8) else {
+            return
+        }
+
+        let script = """
+        (function() {
+          var payload = \(jsonText);
+          if (typeof window.onVideoDiaryUploadSubmitted === 'function') {
+            window.onVideoDiaryUploadSubmitted(payload);
+          } else {
+            console.log('onVideoDiaryUploadSubmitted not found', payload);
+          }
+        })();
+        """
+        wkWebView.evaluateJavaScript(script, completionHandler: nil)
+    }
+}
